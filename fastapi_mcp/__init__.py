@@ -14,10 +14,18 @@ except Exception:  # pragma: no cover
 
 from .server import FastApiMCP
 from .types import AuthConfig, OAuthMetadata
+from .auth.providers.base import AuthProvider, AuthProviderError, AuthProviderRegistry
+from .auth.providers.auth0 import Auth0Provider
+from .auth.providers.clerk import ClerkProvider
 
 
 __all__ = [
     "FastApiMCP",
     "AuthConfig",
     "OAuthMetadata",
+    "AuthProvider",
+    "AuthProviderError",
+    "AuthProviderRegistry",
+    "Auth0Provider",
+    "ClerkProvider",
 ]

@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 import time
-from typing import Any, Dict, Annotated, Union, Optional, Sequence, Literal, List
+from typing import Any, Dict, Annotated, Union, Optional, Sequence, Literal, List, TYPE_CHECKING
 from typing_extensions import Doc
 from pydantic import (
     BaseModel,
@@ -10,6 +12,9 @@ from pydantic import (
 )
 from pydantic.main import IncEx
 from fastapi import params
+
+if TYPE_CHECKING:
+    pass
 
 
 StrHttpUrl = Annotated[Union[str, HttpUrl], HttpUrl]
@@ -179,6 +184,34 @@ class AuthConfig(BaseType):
             """
         ),
     ] = "2025-03-26"
+
+    auth_provider: Annotated[
+        Optional[Any],
+        Doc(
+            """
+            An auth provider adapter instance (e.g. ``Auth0Provider`` or ``ClerkProvider``).
+
+            When set, the provider's ``build_config()`` method is called during validation
+            to populate ``issuer``, ``client_id``, ``dependencies``, and the other OAuth
+            fields automatically.  You can still override individual fields after the
+            provider has been applied.
+
+            Example:
+            ```python
+            from fastapi_mcp.auth.providers import Auth0Provider
+
+            provider = Auth0Provider(
+                domain="my-app.us.auth0.com",
+                client_id="abc123",
+                client_secret="secret",
+                audience="https://my-api.example.com",
+            )
+
+            auth_config = AuthConfig(auth_provider=provider)
+            ```
+            """
+        ),
+    ] = None
 
     dependencies: Annotated[
         Optional[Sequence[params.Depends]],
@@ -353,6 +386,47 @@ class AuthConfig(BaseType):
 
     @model_validator(mode="after")
     def validate_required_fields(self):
+        # If an auth_provider is set, apply its config to fill in defaults.
+        if self.auth_provider is not None:
+            from fastapi_mcp.auth.providers.base import AuthProvider as _AP, AuthProviderError
+
+            if not isinstance(self.auth_provider, _AP):
+                raise ValueError(
+                    "auth_provider must be an instance of AuthProvider (e.g. Auth0Provider or ClerkProvider)"
+                )
+
+            try:
+                provider_config = self.auth_provider.safe_build_config()
+            except AuthProviderError as exc:
+                raise ValueError(str(exc)) from exc
+
+            # Only apply provider values to fields that weren't explicitly set
+            # by the user (i.e. still at their defaults).
+            if self.issuer is None:
+                self.issuer = provider_config.issuer
+            if self.authorize_url is None and provider_config.authorize_url:
+                self.authorize_url = provider_config.authorize_url
+            if self.audience is None and provider_config.audience:
+                self.audience = provider_config.audience
+            if self.default_scope == "openid profile email" and provider_config.default_scope:
+                self.default_scope = provider_config.default_scope
+            if self.client_id is None and provider_config.client_id:
+                self.client_id = provider_config.client_id
+            if self.client_secret is None and provider_config.client_secret:
+                self.client_secret = provider_config.client_secret
+            if self.oauth_metadata_url is None and provider_config.oauth_metadata_url:
+                self.oauth_metadata_url = provider_config.oauth_metadata_url
+            if self.custom_oauth_metadata is None and provider_config.custom_oauth_metadata:
+                self.custom_oauth_metadata = provider_config.custom_oauth_metadata
+            if self.dependencies is None and provider_config.dependencies:
+                self.dependencies = provider_config.dependencies
+
+            # Providers opt in to proxies by default
+            if not self.setup_proxies and provider_config.setup_proxies:
+                self.setup_proxies = provider_config.setup_proxies
+            if provider_config.setup_fake_dynamic_registration:
+                self.setup_fake_dynamic_registration = provider_config.setup_fake_dynamic_registration
+
         if self.custom_oauth_metadata is None and self.issuer is None and not self.dependencies:
             raise ValueError("at least one of 'issuer', 'custom_oauth_metadata' or 'dependencies' is required")
 

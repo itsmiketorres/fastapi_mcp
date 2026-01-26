@@ -1,0 +1,239 @@
+---
+title: Auth Provider Adapters
+description: Simplify OAuth/OIDC setup for your MCP server with built-in provider adapters for Auth0, Clerk, and more.
+icon: shield-check
+---
+
+# Auth Provider Adapters
+
+FastAPI-MCP ships with an **auth provider adapter** system that lets you add
+OAuth / OIDC authentication to your MCP server with just a few lines of code.
+
+Instead of manually configuring `issuer`, `client_id`, `authorize_url`, proxy
+flags, and dependencies, you can pick a provider adapter that knows the
+right defaults for your identity platform and pass it to `AuthConfig`.
+
+## Quick Start
+
+### Auth0
+
+```python
+from fastapi_mcp import FastApiMCP, AuthConfig
+from fastapi_mcp.auth.providers import Auth0Provider
+
+provider = Auth0Provider(
+    domain="your-tenant.us.auth0.com",
+    client_id="YOUR_CLIENT_ID",
+    client_secret="YOUR_CLIENT_SECRET",
+    audience="https://your-api.example.com",   # optional but recommended
+)
+
+mcp = FastApiMCP(
+    app,
+    auth_config=AuthConfig(auth_provider=provider),
+)
+mcp.mount_http()
+```
+
+### Clerk
+
+```python
+from fastapi_mcp import FastApiMCP, AuthConfig
+from fastapi_mcp.auth.providers import ClerkProvider
+
+provider = ClerkProvider(
+    domain="your-app.clerk.accounts.dev",
+    client_id="YOUR_CLIENT_ID",
+    client_secret="YOUR_CLIENT_SECRET",
+)
+
+mcp = FastApiMCP(
+    app,
+    auth_config=AuthConfig(auth_provider=provider),
+)
+mcp.mount_http()
+```
+
+## How It Works
+
+1. You create a provider instance with your provider-specific credentials.
+2. You pass it to `AuthConfig(auth_provider=...)`.
+3. During validation, `AuthConfig` calls `provider.build_config()` to get a
+   normalized `AuthProviderConfig`.
+4. The returned values populate `AuthConfig` fields that were not explicitly
+   set — so you can always override individual settings.
+
+```
+Auth0Provider / ClerkProvider / YourProvider
+        │
+        ▼
+  build_config()  ──►  AuthProviderConfig
+        │
+        ▼
+  AuthConfig (applies defaults)
+        │
+        ▼
+  FastApiMCP._setup_auth()  ──►  OAuth proxies, metadata, dependencies
+```
+
+## Built-in Providers
+
+### `Auth0Provider`
+
+| Parameter | Required | Description |
+|---|---|---|
+| `domain` | Yes | Auth0 tenant domain, e.g. `"my-app.us.auth0.com"` |
+| `client_id` | Yes | OAuth client ID |
+| `client_secret` | Yes | OAuth client secret |
+| `audience` | No | API audience identifier (recommended) |
+| `default_scope` | No | Space-separated scopes (default: `"openid profile email"`) |
+| `custom_dependencies` | No | Your own FastAPI `Depends()` for token validation |
+
+**Auth0 setup checklist:**
+
+1. Create a **Regular Web Application** in your Auth0 dashboard.
+2. Note the **Domain**, **Client ID**, and **Client Secret**.
+3. Create an **API** and note its **Identifier** (this is your `audience`).
+4. Under the application's **Allowed Callback URLs**, add the URL your MCP
+   client will redirect to.
+
+### `ClerkProvider`
+
+| Parameter | Required | Description |
+|---|---|---|
+| `domain` | Yes | Clerk domain, e.g. `"my-app.clerk.accounts.dev"` |
+| `client_id` | Yes | OAuth client ID from Clerk |
+| `client_secret` | Yes | OAuth client secret from Clerk |
+| `default_scope` | No | Space-separated scopes (default: `"openid profile email"`) |
+| `authorized_parties` | No | Allowed `azp` claims (informational — use `custom_dependencies` to enforce) |
+| `custom_dependencies` | No | Your own FastAPI `Depends()` for token validation |
+
+**Clerk setup checklist:**
+
+1. Create a Clerk application in your dashboard.
+2. Note the **Domain** shown on the overview page (e.g.
+   `"my-app.clerk.accounts.dev"` or your custom domain).
+3. Under **API Keys**, find the **OAuth Client ID** and **Client Secret**.
+
+## Overriding Provider Defaults
+
+Any field you set directly on `AuthConfig` takes precedence over the value
+returned by the provider:
+
+```python
+provider = Auth0Provider(
+    domain="my-tenant.us.auth0.com",
+    client_id="cid",
+    client_secret="csecret",
+    audience="https://provider-audience.example.com",
+)
+
+config = AuthConfig(
+    auth_provider=provider,
+    audience="https://my-override.example.com",  # wins over provider
+)
+
+assert config.audience == "https://my-override.example.com"
+```
+
+## Using Custom Token Validation
+
+Both built-in providers include a lightweight FastAPI dependency that simply
+checks for the presence of a bearer token.  This is enough to trigger the
+MCP client's OAuth flow.
+
+For production use, you should provide your own dependency that performs full
+JWT verification (signature, expiry, audience, etc.):
+
+```python
+from fastapi import Depends, HTTPException, Request
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+import jwt  # PyJWT
+
+security = HTTPBearer()
+
+async def verify_auth0_jwt(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+):
+    try:
+        payload = jwt.decode(
+            credentials.credentials,
+            key="YOUR_PUBLIC_KEY_OR_JWKS",
+            algorithms=["RS256"],
+            audience="https://your-api.example.com",
+            issuer="https://your-tenant.us.auth0.com/",
+        )
+        return payload
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+provider = Auth0Provider(
+    domain="your-tenant.us.auth0.com",
+    client_id="cid",
+    client_secret="csecret",
+    custom_dependencies=[Depends(verify_auth0_jwt)],
+)
+```
+
+## Creating a Custom Provider
+
+To add support for another identity provider, subclass `AuthProvider` and
+implement `build_config()`.  See `fastapi_mcp/auth/providers/_template.py`
+for a copy-paste starting point.
+
+```python
+from fastapi_mcp.auth.providers.base import AuthProvider, AuthProviderConfig
+
+class KeycloakProvider(AuthProvider):
+    name = "keycloak"  # auto-registers with the global registry
+
+    def __init__(self, server_url: str, realm: str, client_id: str, client_secret: str):
+        self.server_url = server_url.rstrip("/")
+        self.realm = realm
+        self.client_id = client_id
+        self.client_secret = client_secret
+
+    def build_config(self) -> AuthProviderConfig:
+        base = f"{self.server_url}/realms/{self.realm}"
+        return AuthProviderConfig(
+            issuer=base,
+            authorize_url=f"{base}/protocol/openid-connect/auth",
+            token_url=f"{base}/protocol/openid-connect/token",
+            client_id=self.client_id,
+            client_secret=self.client_secret,
+            oauth_metadata_url=f"{base}/.well-known/openid-configuration",
+        )
+```
+
+Then use it exactly like the built-in providers:
+
+```python
+provider = KeycloakProvider(
+    server_url="https://keycloak.example.com",
+    realm="my-realm",
+    client_id="cid",
+    client_secret="csecret",
+)
+mcp = FastApiMCP(app, auth_config=AuthConfig(auth_provider=provider))
+```
+
+### Provider Registration
+
+Setting a non-empty `name` on your subclass automatically registers it
+with `AuthProviderRegistry`.  You can look up registered providers
+programmatically:
+
+```python
+from fastapi_mcp.auth.providers.base import AuthProviderRegistry
+
+print(AuthProviderRegistry.available())
+# ['auth0', 'clerk', 'keycloak']
+
+provider_cls = AuthProviderRegistry.get("keycloak")
+```
+
+## Compatibility
+
+The provider adapter system is fully backwards-compatible.  Existing code
+that configures `AuthConfig` directly (without an `auth_provider`) continues
+to work without any changes.
