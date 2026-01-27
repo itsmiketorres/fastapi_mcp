@@ -39,6 +39,8 @@
 
 - **Preserve documentation** of all your endpoints, just as it is in Swagger
 
+- **Tool annotations** - Automatic MCP tool annotations inferred from HTTP methods so clients can correctly identify read-only vs. write tools
+
 - **Flexible deployment** - Mount your MCP server to the same app, or deploy separately
 
 - **ASGI transport** - Uses FastAPI's ASGI interface directly for efficient communication
@@ -79,6 +81,63 @@ mcp.mount()
 ```
 
 That's it! Your auto-generated MCP server is now available at `https://app.base.url/mcp`.
+
+## Tool Annotations
+
+FastAPI-MCP automatically sets [MCP tool annotations](https://modelcontextprotocol.io/docs/concepts/tools) based on the HTTP method of each endpoint. This tells MCP clients (like ChatGPT, Claude Desktop, etc.) whether a tool is read-only, destructive, or idempotent — so they can display accurate permissions and make better decisions about tool usage.
+
+**Default annotations inferred from HTTP methods:**
+
+| HTTP Method | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
+|---|---|---|---|---|
+| GET / HEAD / OPTIONS | `true` | `false` | `true` | `true` |
+| PUT | `false` | `false` | `true` | `true` |
+| POST | `false` | `false` | `false` | `true` |
+| PATCH | `false` | `false` | `false` | `true` |
+| DELETE | `false` | `true` | `true` | `true` |
+
+### Using the `@mcp_annotations` decorator
+
+The most FastAPI-native way to customize annotations is with the `@mcp_annotations` decorator on your endpoint functions:
+
+```python
+from fastapi_mcp import FastApiMCP, mcp_annotations
+
+@app.post("/search", operation_id="search_items")
+@mcp_annotations(readOnlyHint=True, idempotentHint=True)
+async def search_items(query: str):
+    """POST but actually read-only (search via request body)."""
+    ...
+
+@app.delete("/items/{id}/archive", operation_id="archive_item")
+@mcp_annotations(destructiveHint=False)
+async def archive_item(id: int):
+    """Soft-delete: marks as archived but doesn't destroy data."""
+    ...
+
+mcp = FastApiMCP(app)
+mcp.mount_http()
+```
+
+### Using the `tool_annotations` constructor parameter
+
+You can also pass overrides as a dictionary keyed by tool name when creating the MCP server:
+
+```python
+from fastapi_mcp import FastApiMCP, ToolAnnotations
+
+mcp = FastApiMCP(
+    app,
+    tool_annotations={
+        "delete_item": ToolAnnotations(destructiveHint=True, idempotentHint=False),
+        "search_items": ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    },
+)
+```
+
+Constructor overrides take priority over `@mcp_annotations` decorators, which take priority over automatic inference.
+
+For full documentation, see [docs/configurations/tool-annotations.mdx](docs/configurations/tool-annotations.mdx). For a runnable example, see [examples/tool_annotations.py](examples/tool_annotations.py).
 
 ## Documentation, Examples and Advanced Usage
 

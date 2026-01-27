@@ -12,7 +12,7 @@ except Exception:  # pragma: no cover
     # Fallback for local development
     __version__ = "0.0.0.dev0"  # pragma: no cover
 
-from .server import FastApiMCP
+from .server import FastApiMCP, ToolAnnotations, mcp_annotations
 from .types import AuthConfig, OAuthMetadata
 
 
@@ -20,4 +20,6 @@ __all__ = [
     "FastApiMCP",
     "AuthConfig",
     "OAuthMetadata",
+    "ToolAnnotations",
+    "mcp_annotations",
 ]

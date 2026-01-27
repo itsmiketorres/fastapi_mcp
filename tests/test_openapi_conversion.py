@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
 import mcp.types as types
 
-from fastapi_mcp.openapi.convert import convert_openapi_to_mcp_tools
+from fastapi_mcp.openapi.convert import convert_openapi_to_mcp_tools, _infer_tool_annotations
 from fastapi_mcp.openapi.utils import (
     clean_schema_for_display,
     generate_example_from_schema,
@@ -422,3 +422,272 @@ def test_body_params_edge_cases(complex_fastapi_app: FastAPI):
     if "items" in properties:
         item_props = properties["items"]["items"]["properties"]
         assert "total" in item_props
+
+
+def test_infer_tool_annotations_from_http_methods():
+    """Test that _infer_tool_annotations returns correct annotations for each HTTP method."""
+    # GET should be read-only, non-destructive, idempotent
+    get_annotations = _infer_tool_annotations("get")
+    assert get_annotations.readOnlyHint is True
+    assert get_annotations.destructiveHint is False
+    assert get_annotations.idempotentHint is True
+    assert get_annotations.openWorldHint is True
+
+    # HEAD should behave like GET (read-only, non-destructive, idempotent)
+    head_annotations = _infer_tool_annotations("head")
+    assert head_annotations.readOnlyHint is True
+    assert head_annotations.destructiveHint is False
+    assert head_annotations.idempotentHint is True
+    assert head_annotations.openWorldHint is True
+
+    # OPTIONS should be read-only, non-destructive, idempotent
+    options_annotations = _infer_tool_annotations("options")
+    assert options_annotations.readOnlyHint is True
+    assert options_annotations.destructiveHint is False
+    assert options_annotations.idempotentHint is True
+    assert options_annotations.openWorldHint is True
+
+    # TRACE should be read-only, non-destructive, idempotent
+    trace_annotations = _infer_tool_annotations("trace")
+    assert trace_annotations.readOnlyHint is True
+    assert trace_annotations.destructiveHint is False
+    assert trace_annotations.idempotentHint is True
+    assert trace_annotations.openWorldHint is True
+
+    # DELETE should be destructive, idempotent, not read-only
+    delete_annotations = _infer_tool_annotations("delete")
+    assert delete_annotations.readOnlyHint is False
+    assert delete_annotations.destructiveHint is True
+    assert delete_annotations.idempotentHint is True
+    assert delete_annotations.openWorldHint is True
+
+    # PUT should be non-destructive, idempotent, not read-only
+    put_annotations = _infer_tool_annotations("put")
+    assert put_annotations.readOnlyHint is False
+    assert put_annotations.destructiveHint is False
+    assert put_annotations.idempotentHint is True
+    assert put_annotations.openWorldHint is True
+
+    # POST should be non-destructive, not idempotent, not read-only
+    post_annotations = _infer_tool_annotations("post")
+    assert post_annotations.readOnlyHint is False
+    assert post_annotations.destructiveHint is False
+    assert post_annotations.idempotentHint is False
+    assert post_annotations.openWorldHint is True
+
+    # PATCH should be non-destructive, not idempotent, not read-only
+    patch_annotations = _infer_tool_annotations("patch")
+    assert patch_annotations.readOnlyHint is False
+    assert patch_annotations.destructiveHint is False
+    assert patch_annotations.idempotentHint is False
+    assert patch_annotations.openWorldHint is True
+
+    # Case-insensitive
+    assert _infer_tool_annotations("GET").readOnlyHint is True
+    assert _infer_tool_annotations("Delete").destructiveHint is True
+    assert _infer_tool_annotations("HEAD").readOnlyHint is True
+    assert _infer_tool_annotations("Options").readOnlyHint is True
+
+
+def test_tools_have_annotations(simple_fastapi_app: FastAPI):
+    """Test that all converted tools have annotations set."""
+    openapi_schema = get_openapi(
+        title=simple_fastapi_app.title,
+        version=simple_fastapi_app.version,
+        openapi_version=simple_fastapi_app.openapi_version,
+        description=simple_fastapi_app.description,
+        routes=simple_fastapi_app.routes,
+    )
+
+    tools, operation_map = convert_openapi_to_mcp_tools(openapi_schema)
+
+    for tool in tools:
+        assert tool.annotations is not None, f"Tool {tool.name} should have annotations"
+
+    # Verify specific tools have correct annotations based on their HTTP method
+    get_tools = ["list_items", "get_item", "raise_error"]
+    post_tools = ["create_item"]
+    put_tools = ["update_item"]
+    delete_tools = ["delete_item"]
+
+    for tool in tools:
+        if tool.name in get_tools:
+            assert tool.annotations.readOnlyHint is True, f"{tool.name} should be read-only"
+            assert tool.annotations.destructiveHint is False, f"{tool.name} should not be destructive"
+            assert tool.annotations.idempotentHint is True, f"{tool.name} should be idempotent"
+        elif tool.name in post_tools:
+            assert tool.annotations.readOnlyHint is False, f"{tool.name} should not be read-only"
+            assert tool.annotations.destructiveHint is False, f"{tool.name} should not be destructive"
+            assert tool.annotations.idempotentHint is False, f"{tool.name} should not be idempotent"
+        elif tool.name in put_tools:
+            assert tool.annotations.readOnlyHint is False, f"{tool.name} should not be read-only"
+            assert tool.annotations.destructiveHint is False, f"{tool.name} should not be destructive"
+            assert tool.annotations.idempotentHint is True, f"{tool.name} should be idempotent"
+        elif tool.name in delete_tools:
+            assert tool.annotations.readOnlyHint is False, f"{tool.name} should not be read-only"
+            assert tool.annotations.destructiveHint is True, f"{tool.name} should be destructive"
+            assert tool.annotations.idempotentHint is True, f"{tool.name} should be idempotent"
+
+
+def test_custom_tool_annotations_override(simple_fastapi_app: FastAPI):
+    """Test that custom tool_annotations keyed by tool name override auto-inferred annotations."""
+    openapi_schema = get_openapi(
+        title=simple_fastapi_app.title,
+        version=simple_fastapi_app.version,
+        openapi_version=simple_fastapi_app.openapi_version,
+        description=simple_fastapi_app.description,
+        routes=simple_fastapi_app.routes,
+    )
+
+    # Keys are tool names (the operation_id values exposed as MCP tool names)
+    custom_annotations = {
+        "list_items": types.ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+            openWorldHint=False,
+        ),
+        "create_item": types.ToolAnnotations(
+            readOnlyHint=True,
+        ),
+    }
+
+    tools, _ = convert_openapi_to_mcp_tools(openapi_schema, tool_annotations=custom_annotations)
+
+    list_items_tool = next(t for t in tools if t.name == "list_items")
+    assert list_items_tool.annotations is not None
+    assert list_items_tool.annotations.readOnlyHint is False  # Overridden from True
+    assert list_items_tool.annotations.destructiveHint is True  # Overridden from False
+    assert list_items_tool.annotations.idempotentHint is False  # Overridden from True
+    assert list_items_tool.annotations.openWorldHint is False  # Overridden from True
+
+    create_item_tool = next(t for t in tools if t.name == "create_item")
+    assert create_item_tool.annotations is not None
+    assert create_item_tool.annotations.readOnlyHint is True  # Overridden from False
+
+    # Tools not in the override map should still have auto-inferred annotations
+    get_item_tool = next(t for t in tools if t.name == "get_item")
+    assert get_item_tool.annotations is not None
+    assert get_item_tool.annotations.readOnlyHint is True  # Auto-inferred from GET
+
+
+def test_complex_app_annotations(complex_fastapi_app: FastAPI):
+    """Test annotations on complex app with mixed HTTP methods."""
+    openapi_schema = get_openapi(
+        title=complex_fastapi_app.title,
+        version=complex_fastapi_app.version,
+        openapi_version=complex_fastapi_app.openapi_version,
+        description=complex_fastapi_app.description,
+        routes=complex_fastapi_app.routes,
+    )
+
+    tools, _ = convert_openapi_to_mcp_tools(openapi_schema)
+
+    # GET endpoints should be read-only
+    for tool_name in ["list_products", "get_product", "get_customer"]:
+        tool = next(t for t in tools if t.name == tool_name)
+        assert tool.annotations is not None
+        assert tool.annotations.readOnlyHint is True, f"{tool_name} should be read-only"
+        assert tool.annotations.destructiveHint is False
+        assert tool.annotations.idempotentHint is True
+
+    # POST endpoint should not be read-only
+    create_order_tool = next(t for t in tools if t.name == "create_order")
+    assert create_order_tool.annotations is not None
+    assert create_order_tool.annotations.readOnlyHint is False
+    assert create_order_tool.annotations.destructiveHint is False
+    assert create_order_tool.annotations.idempotentHint is False
+
+
+def test_mcp_annotations_decorator():
+    """Test that @mcp_annotations decorator attaches annotations and FastApiMCP picks them up."""
+    from fastapi_mcp import FastApiMCP, mcp_annotations
+
+    app = FastAPI(title="Decorator Test")
+
+    @app.post("/search", operation_id="search_items")
+    @mcp_annotations(readOnlyHint=True, idempotentHint=True)
+    async def search_items(query: str = ""):
+        return []
+
+    @app.delete("/items/{item_id}/archive", operation_id="archive_item")
+    @mcp_annotations(destructiveHint=False)
+    async def archive_item(item_id: int):
+        return {"archived": True}
+
+    # Auto-inferred endpoint (no decorator)
+    @app.get("/items", operation_id="list_items")
+    async def list_items():
+        return []
+
+    mcp = FastApiMCP(app)
+
+    # search_items: POST but decorator overrides to read-only
+    search_tool = next(t for t in mcp.tools if t.name == "search_items")
+    assert search_tool.annotations is not None
+    assert search_tool.annotations.readOnlyHint is True
+    assert search_tool.annotations.idempotentHint is True
+
+    # archive_item: DELETE but decorator overrides destructiveHint
+    archive_tool = next(t for t in mcp.tools if t.name == "archive_item")
+    assert archive_tool.annotations is not None
+    assert archive_tool.annotations.destructiveHint is False
+
+    # list_items: no decorator, auto-inferred from GET
+    list_tool = next(t for t in mcp.tools if t.name == "list_items")
+    assert list_tool.annotations is not None
+    assert list_tool.annotations.readOnlyHint is True
+    assert list_tool.annotations.idempotentHint is True
+
+
+def test_mcp_annotations_decorator_preserves_function():
+    """Test that @mcp_annotations does not alter the endpoint function behavior."""
+    from fastapi_mcp import mcp_annotations
+
+    @mcp_annotations(readOnlyHint=True)
+    def my_func(x: int) -> int:
+        return x * 2
+
+    assert my_func(5) == 10
+    assert my_func.__name__ == "my_func"
+    assert hasattr(my_func, "_mcp_annotations")
+    assert my_func._mcp_annotations.readOnlyHint is True
+
+
+def test_constructor_overrides_decorator():
+    """Test that tool_annotations constructor param (keyed by tool name) takes priority over @mcp_annotations."""
+    from fastapi_mcp import FastApiMCP, ToolAnnotations, mcp_annotations
+
+    app = FastAPI(title="Priority Test")
+
+    @app.post("/items", operation_id="create_item")
+    @mcp_annotations(destructiveHint=False, readOnlyHint=False)
+    async def create_item():
+        return {}
+
+    # Constructor-level tool_annotations keyed by tool name take highest priority
+    mcp = FastApiMCP(
+        app,
+        tool_annotations={
+            "create_item": ToolAnnotations(destructiveHint=True),
+        },
+    )
+
+    tool = next(t for t in mcp.tools if t.name == "create_item")
+    assert tool.annotations is not None
+    # Constructor override wins over decorator
+    assert tool.annotations.destructiveHint is True
+
+
+def test_decorator_with_partial_fields():
+    """Test that decorator with partial fields only sets those fields."""
+    from fastapi_mcp import mcp_annotations
+
+    @mcp_annotations(readOnlyHint=True)
+    def my_endpoint():
+        pass
+
+    annotations = my_endpoint._mcp_annotations
+    assert annotations.readOnlyHint is True
+    # Other fields should be at their ToolAnnotations defaults (None)
+    # The actual values used at tool creation time come from the decorator annotations object

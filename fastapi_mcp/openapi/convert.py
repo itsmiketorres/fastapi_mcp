@@ -1,6 +1,6 @@
 import json
 import logging
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import mcp.types as types
 
@@ -14,10 +14,58 @@ from .utils import (
 logger = logging.getLogger(__name__)
 
 
+def _infer_tool_annotations(method: str) -> types.ToolAnnotations:
+    """
+    Infer MCP tool annotations from the HTTP method.
+
+    - GET: read-only, not destructive, idempotent
+    - HEAD: read-only, not destructive, idempotent (like GET, metadata only)
+    - OPTIONS: read-only, not destructive, idempotent (server capability discovery)
+    - TRACE: read-only, not destructive, idempotent (diagnostic echo)
+    - DELETE: not read-only, destructive, idempotent
+    - PUT: not read-only, not destructive, idempotent
+    - POST: not read-only, not destructive, not idempotent
+    - PATCH: not read-only, not destructive, not idempotent
+
+    All tools are open-world since they interact with an API.
+    """
+    method = method.lower()
+    if method in ("get", "head", "options", "trace"):
+        return types.ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=True,
+        )
+    elif method == "delete":
+        return types.ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=True,
+            openWorldHint=True,
+        )
+    elif method == "put":
+        return types.ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=True,
+        )
+    else:
+        # POST, PATCH, and any other methods
+        return types.ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        )
+
+
 def convert_openapi_to_mcp_tools(
     openapi_schema: Dict[str, Any],
     describe_all_responses: bool = False,
     describe_full_response_schema: bool = False,
+    tool_annotations: Optional[Dict[str, types.ToolAnnotations]] = None,
 ) -> Tuple[List[types.Tool], Dict[str, Dict[str, Any]]]:
     """
     Convert OpenAPI operations to MCP tools.
@@ -26,11 +74,13 @@ def convert_openapi_to_mcp_tools(
         openapi_schema: The OpenAPI schema
         describe_all_responses: Whether to include all possible response schemas in tool descriptions
         describe_full_response_schema: Whether to include full response schema in tool descriptions
+        tool_annotations: Optional mapping of tool names to custom ToolAnnotations.
+            If provided for a tool, the custom annotations are used instead of auto-inferred ones.
 
     Returns:
         A tuple containing:
         - A list of MCP tools
-        - A mapping of operation IDs to operation details for HTTP execution
+        - A mapping of tool names to operation details for HTTP execution
     """
     # Resolve all references in the schema at once
     resolved_openapi_schema = resolve_schema_references(openapi_schema, openapi_schema)
@@ -42,7 +92,7 @@ def convert_openapi_to_mcp_tools(
     for path, path_item in resolved_openapi_schema.get("paths", {}).items():
         for method, operation in path_item.items():
             # Skip non-HTTP methods
-            if method not in ["get", "post", "put", "delete", "patch"]:
+            if method not in ["get", "post", "put", "delete", "patch", "head", "options", "trace"]:
                 logger.warning(f"Skipping non-HTTP method: {method}")
                 continue
 
@@ -259,8 +309,20 @@ def convert_openapi_to_mcp_tools(
             if required_props:
                 input_schema["required"] = required_props
 
+            # Determine tool annotations: use custom override keyed by tool name if provided,
+            # otherwise auto-infer from the HTTP method
+            if tool_annotations and operation_id in tool_annotations:
+                annotations = tool_annotations[operation_id]
+            else:
+                annotations = _infer_tool_annotations(method)
+
             # Create the MCP tool definition
-            tool = types.Tool(name=operation_id, description=tool_description, inputSchema=input_schema)
+            tool = types.Tool(
+                name=operation_id,
+                description=tool_description,
+                inputSchema=input_schema,
+                annotations=annotations,
+            )
 
             tools.append(tool)
 

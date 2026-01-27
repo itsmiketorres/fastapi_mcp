@@ -1,0 +1,195 @@
+---
+title: Tool Annotations
+description: Configure MCP tool annotations to tell clients whether your tools are read-only, destructive, or idempotent.
+---
+
+# Tool Annotations
+
+FastAPI-MCP supports [MCP tool annotations](https://modelcontextprotocol.io/docs/concepts/tools) which provide metadata hints about tool behavior. These annotations tell MCP clients (ChatGPT, Claude Desktop, etc.) whether a tool is **read-only**, **destructive**, **idempotent**, or interacts with the **open world** — so they can display accurate permission indicators and make better decisions about tool usage.
+
+Without annotations, most MCP clients default to showing all tools as having write/destructive privileges. FastAPI-MCP solves this by automatically inferring correct annotations from your HTTP methods.
+
+## Annotation Fields
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `readOnlyHint` | `bool` | `False` | If `True`, the tool only reads data and never modifies state |
+| `destructiveHint` | `bool` | `True` | If `True`, the tool may perform destructive/irreversible updates |
+| `idempotentHint` | `bool` | `False` | If `True`, calling the tool repeatedly with the same arguments has no additional effect |
+| `openWorldHint` | `bool` | `True` | If `True`, the tool interacts with external entities (web APIs, databases, etc.) |
+| `title` | `str` | `None` | Optional human-readable title for the tool |
+
+> **Note:** All annotation properties are *hints*, not guarantees. Clients should not make security-critical decisions based solely on annotations.
+
+## Automatic Inference from HTTP Methods
+
+By default, FastAPI-MCP infers annotations from the HTTP method of each endpoint:
+
+| HTTP Method | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
+|---|---|---|---|---|
+| GET | `True` | `False` | `True` | `True` |
+| HEAD | `True` | `False` | `True` | `True` |
+| OPTIONS | `True` | `False` | `True` | `True` |
+| TRACE | `True` | `False` | `True` | `True` |
+| PUT | `False` | `False` | `True` | `True` |
+| POST | `False` | `False` | `False` | `True` |
+| PATCH | `False` | `False` | `False` | `True` |
+| DELETE | `False` | `True` | `True` | `True` |
+
+This means a `GET /items` endpoint is automatically marked as read-only and safe to call without side effects, while a `DELETE /items/{id}` endpoint is correctly marked as destructive.
+
+## Customizing Annotations
+
+There are three ways to customize annotations, listed in order of priority (highest first):
+
+### 1. The `@mcp_annotations` Decorator (Recommended)
+
+The most FastAPI-native approach. Apply the `@mcp_annotations` decorator directly to your endpoint functions. The decorator accepts the same fields as `ToolAnnotations` — you only need to specify the fields you want to override:
+
+```python
+from fastapi import FastAPI
+from fastapi_mcp import FastApiMCP, mcp_annotations
+
+app = FastAPI()
+
+@app.post("/search", operation_id="search_items")
+@mcp_annotations(readOnlyHint=True, idempotentHint=True)
+async def search_items(query: str):
+    """Search is POST (accepts a body) but is actually read-only."""
+    return db.search(query)
+
+@app.delete("/archive/{item_id}", operation_id="archive_item")
+@mcp_annotations(destructiveHint=False)
+async def archive_item(item_id: int):
+    """Soft-delete: marks as archived but doesn't destroy data."""
+    return db.archive(item_id)
+
+@app.put("/items/{item_id}", operation_id="upsert_item")
+@mcp_annotations(destructiveHint=False, openWorldHint=False)
+async def upsert_item(item_id: int, data: dict):
+    """Idempotent upsert into a local database (no external calls)."""
+    return db.upsert(item_id, data)
+
+mcp = FastApiMCP(app)
+mcp.mount_http()
+```
+
+The decorator order matters: `@mcp_annotations` should be placed **after** the route decorator (`@app.get`, `@app.post`, etc.) so that the annotation is attached to the actual endpoint function that FastAPI registers.
+
+### 2. The `tool_annotations` Constructor Parameter
+
+Pass a dictionary mapping **tool names** to `ToolAnnotations` objects when creating your `FastApiMCP` instance. The keys are the tool names as they appear to MCP clients (which correspond to the `operation_id` you set on your FastAPI routes). This takes the highest priority and overrides both auto-inferred and decorator-based annotations:
+
+```python
+from fastapi_mcp import FastApiMCP, ToolAnnotations
+
+mcp = FastApiMCP(
+    app,
+    tool_annotations={
+        "search_items": ToolAnnotations(
+            readOnlyHint=True,
+            idempotentHint=True,
+        ),
+        "delete_item": ToolAnnotations(
+            destructiveHint=True,
+            idempotentHint=False,
+        ),
+    },
+)
+```
+
+This approach is useful when you cannot modify the endpoint code (e.g., third-party routers) or want to centralize all annotation overrides in one place.
+
+### 3. Automatic Inference (Default)
+
+If neither a decorator nor an explicit override is provided, annotations are inferred from the HTTP method as described in the table above. This works correctly for the vast majority of RESTful APIs.
+
+## Priority Order
+
+When multiple annotation sources exist for the same tool, they are resolved in this order:
+
+1. **`tool_annotations` dict** (highest priority) — passed to `FastApiMCP()`
+2. **`@mcp_annotations` decorator** — attached to the endpoint function
+3. **HTTP method inference** (lowest priority) — automatic default
+
+## Real-World Examples
+
+### E-Commerce API
+
+```python
+from fastapi import FastAPI
+from fastapi_mcp import FastApiMCP, mcp_annotations
+
+app = FastAPI()
+
+# Standard GET — auto-inferred as read-only
+@app.get("/products", operation_id="list_products")
+async def list_products():
+    ...
+
+# Search via POST body — override to read-only
+@app.post("/products/search", operation_id="search_products")
+@mcp_annotations(readOnlyHint=True, idempotentHint=True)
+async def search_products(filters: dict):
+    ...
+
+# Standard POST — auto-inferred as non-read-only, non-idempotent
+@app.post("/orders", operation_id="create_order")
+async def create_order(order: dict):
+    ...
+
+# Cancel is a soft operation — override destructive hint
+@app.delete("/orders/{order_id}", operation_id="cancel_order")
+@mcp_annotations(destructiveHint=False)
+async def cancel_order(order_id: str):
+    """Cancels but doesn't permanently delete the order."""
+    ...
+
+# Payment processing hits external APIs
+@app.post("/payments", operation_id="process_payment")
+@mcp_annotations(openWorldHint=True, destructiveHint=True)
+async def process_payment(payment: dict):
+    """Charges a credit card via Stripe — destructive and external."""
+    ...
+
+mcp = FastApiMCP(app)
+mcp.mount_http()
+```
+
+### Internal Microservice (Closed World)
+
+```python
+from fastapi import FastAPI
+from fastapi_mcp import FastApiMCP, ToolAnnotations
+
+app = FastAPI()
+
+@app.get("/metrics", operation_id="get_metrics")
+async def get_metrics():
+    ...
+
+@app.post("/cache/invalidate", operation_id="invalidate_cache")
+async def invalidate_cache():
+    ...
+
+# All tools in this service only talk to local systems — use tool_annotations
+# to mark them all as closed-world in one place
+mcp = FastApiMCP(
+    app,
+    tool_annotations={
+        "get_metrics": ToolAnnotations(openWorldHint=False),
+        "invalidate_cache": ToolAnnotations(openWorldHint=False, idempotentHint=True),
+    },
+)
+mcp.mount_http()
+```
+
+## How Clients Use Annotations
+
+Different MCP clients interpret annotations in their own way:
+
+- **Claude Desktop / ChatGPT:** May show a permission indicator (e.g., a shield icon) for tools that are not read-only, or prompt the user for confirmation before calling destructive tools.
+- **Automated agents:** May use `readOnlyHint` to decide which tools are safe to call without human approval.
+- **Tool selection:** Clients may prefer idempotent tools when retrying failed operations.
+
+By providing accurate annotations, you help clients present your API's tools correctly and make better decisions about when to request user confirmation.

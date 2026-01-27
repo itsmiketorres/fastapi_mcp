@@ -1,6 +1,7 @@
 import json
 import httpx
-from typing import Dict, Optional, Any, List, Union, Literal, Sequence
+import functools
+from typing import Callable, Dict, Optional, Any, List, Union, Literal, Sequence, TypeVar
 from typing_extensions import Annotated, Doc
 
 from fastapi import FastAPI, Request, APIRouter, params
@@ -13,7 +14,74 @@ from fastapi_mcp.transport.sse import FastApiSseTransport
 from fastapi_mcp.transport.http import FastApiHttpSessionManager
 from fastapi_mcp.types import HTTPRequestInfo, AuthConfig
 
+# Re-export ToolAnnotations for convenient access
+ToolAnnotations = types.ToolAnnotations
+
 import logging
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+
+def mcp_annotations(
+    *,
+    readOnlyHint: Optional[bool] = None,
+    destructiveHint: Optional[bool] = None,
+    idempotentHint: Optional[bool] = None,
+    openWorldHint: Optional[bool] = None,
+    title: Optional[str] = None,
+) -> Callable[[F], F]:
+    """
+    Decorator to attach MCP tool annotations directly to a FastAPI endpoint.
+
+    When applied to a FastAPI route handler, the annotations will be picked up
+    automatically by FastApiMCP during tool conversion, overriding the defaults
+    that are inferred from the HTTP method.
+
+    Args:
+        readOnlyHint: If True, the tool does not modify its environment.
+        destructiveHint: If True, the tool may perform destructive/irreversible updates.
+        idempotentHint: If True, calling the tool repeatedly with the same arguments
+            has no additional effect beyond the first call.
+        openWorldHint: If True, the tool interacts with external entities.
+        title: Optional human-readable title for the tool.
+
+    Example:
+        ```python
+        from fastapi_mcp import mcp_annotations
+
+        @app.post("/search", operation_id="search_items")
+        @mcp_annotations(readOnlyHint=True, idempotentHint=True)
+        async def search_items(query: str):
+            # POST but actually read-only (search via POST body)
+            ...
+        ```
+    """
+    # Build kwargs dict, only including explicitly-set values
+    kwargs: Dict[str, Any] = {}
+    if readOnlyHint is not None:
+        kwargs["readOnlyHint"] = readOnlyHint
+    if destructiveHint is not None:
+        kwargs["destructiveHint"] = destructiveHint
+    if idempotentHint is not None:
+        kwargs["idempotentHint"] = idempotentHint
+    if openWorldHint is not None:
+        kwargs["openWorldHint"] = openWorldHint
+    if title is not None:
+        kwargs["title"] = title
+
+    annotations = types.ToolAnnotations(**kwargs)
+
+    def decorator(func: F) -> F:
+        func._mcp_annotations = annotations  # type: ignore[attr-defined]
+
+        @functools.wraps(func)
+        def wrapper(*args: Any, **kw: Any) -> Any:
+            return func(*args, **kw)
+
+        wrapper._mcp_annotations = annotations  # type: ignore[attr-defined]
+        return wrapper  # type: ignore[return-value]
+
+    return decorator
 
 
 logger = logging.getLogger(__name__)
@@ -84,6 +152,43 @@ class FastApiMCP:
                 """
             ),
         ] = ["authorization"],
+        tool_annotations: Annotated[
+            Optional[Dict[str, types.ToolAnnotations]],
+            Doc(
+                """
+                Optional mapping of tool names to custom MCP ToolAnnotations.
+                Use this to override the auto-inferred annotations for specific tools.
+                The keys are the tool names as exposed to MCP clients (the operation_id
+                you set on your FastAPI routes).
+
+                By default, annotations are inferred from the HTTP method:
+                - GET / HEAD / OPTIONS endpoints are marked as read-only, non-destructive, and idempotent
+                - DELETE endpoints are marked as destructive and idempotent
+                - PUT endpoints are marked as non-destructive and idempotent
+                - POST / PATCH endpoints are marked as non-destructive and non-idempotent
+
+                You can also set annotations per-endpoint using the @mcp_annotations decorator.
+                This parameter takes highest priority over both decorators and auto-inference.
+
+                Example:
+                ```python
+                from fastapi_mcp import ToolAnnotations
+
+                mcp = FastApiMCP(
+                    app,
+                    tool_annotations={
+                        "create_item": ToolAnnotations(
+                            readOnlyHint=False,
+                            destructiveHint=True,
+                            idempotentHint=False,
+                            openWorldHint=True,
+                        ),
+                    },
+                )
+                ```
+                """
+            ),
+        ] = None,
     ):
         # Validate operation and tag filtering options
         if include_operations is not None and exclude_operations is not None:
@@ -108,6 +213,7 @@ class FastApiMCP:
         self._include_tags = include_tags
         self._exclude_tags = exclude_tags
         self._auth_config = auth_config
+        self._tool_annotations = tool_annotations
 
         if self._auth_config:
             self._auth_config = self._auth_config.model_validate(self._auth_config)
@@ -123,6 +229,27 @@ class FastApiMCP:
 
         self.setup_server()
 
+    def _collect_endpoint_annotations(self) -> Dict[str, types.ToolAnnotations]:
+        """
+        Scan FastAPI routes for endpoints decorated with @mcp_annotations
+        and return a mapping of tool_name -> ToolAnnotations.
+
+        The tool name is the operation_id set on the FastAPI route, which
+        becomes the MCP tool name exposed to clients.
+        """
+        annotations_map: Dict[str, types.ToolAnnotations] = {}
+        for route in self.fastapi.routes:
+            if not hasattr(route, "endpoint"):
+                continue
+            endpoint = route.endpoint
+            mcp_annot = getattr(endpoint, "_mcp_annotations", None)
+            if mcp_annot is None:
+                continue
+            tool_name = getattr(route, "operation_id", None)
+            if tool_name:
+                annotations_map[tool_name] = mcp_annot
+        return annotations_map
+
     def setup_server(self) -> None:
         openapi_schema = get_openapi(
             title=self.fastapi.title,
@@ -132,10 +259,17 @@ class FastApiMCP:
             routes=self.fastapi.routes,
         )
 
+        # Merge annotations: decorator-based annotations are discovered from routes first,
+        # then the explicit tool_annotations dict takes highest priority (overrides decorators).
+        merged_annotations = self._collect_endpoint_annotations()
+        if self._tool_annotations:
+            merged_annotations.update(self._tool_annotations)
+
         all_tools, self.operation_map = convert_openapi_to_mcp_tools(
             openapi_schema,
             describe_all_responses=self._describe_all_responses,
             describe_full_response_schema=self._describe_full_response_schema,
+            tool_annotations=merged_annotations if merged_annotations else None,
         )
 
         # Filter tools based on operation IDs and tags
@@ -588,6 +722,10 @@ class FastApiMCP:
             return await client.delete(path, params=query, headers=headers)
         elif method.lower() == "patch":
             return await client.patch(path, params=query, headers=headers, json=body)
+        elif method.lower() == "head":
+            return await client.head(path, params=query, headers=headers)
+        elif method.lower() == "options":
+            return await client.options(path, params=query, headers=headers)
         else:
             raise ValueError(f"Unsupported HTTP method: {method}")
 
@@ -613,7 +751,7 @@ class FastApiMCP:
         operations_by_tag: Dict[str, List[str]] = {}
         for path, path_item in openapi_schema.get("paths", {}).items():
             for method, operation in path_item.items():
-                if method not in ["get", "post", "put", "delete", "patch"]:
+                if method not in ["get", "post", "put", "delete", "patch", "head", "options", "trace"]:
                     continue
 
                 operation_id = operation.get("operationId")
