@@ -35,6 +35,7 @@
         "group": "Advanced Usage",
         "pages": [
           "advanced/auth",
+          "advanced/custom-headers",
           "advanced/deploy",
           "advanced/refresh",
           "advanced/asgi",

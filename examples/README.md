@@ -9,3 +9,6 @@ The following examples demonstrate various features and usage patterns of FastAP
 5. [Reregister Tools](05_reregister_tools_example.py) - Adding endpoints after MCP server creation
 6. [Custom MCP Router](06_custom_mcp_router_example.py) - Advanced routing configuration
 7. [Configure HTTP Timeout](07_configure_http_timeout_example.py) - Customizing timeout settings
+8. [Auth Token Passthrough](08_auth_example_token_passthrough.py) - Rejecting requests without a valid token
+9. [Auth with Auth0](09_auth_example_auth0.py) - OAuth integration with Auth0
+10. [Custom Headers](10_custom_headers_example.py) - Forwarding custom HTTP headers to endpoints

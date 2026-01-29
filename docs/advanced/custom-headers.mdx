@@ -1,0 +1,149 @@
+---
+title: Custom Headers
+icon: arrow-right-arrow-left
+---
+
+FastAPI-MCP can forward HTTP headers from the incoming MCP request to each tool invocation. This is useful when your API endpoints rely on custom headers for authentication, tracing, tenant identification, or other purposes.
+
+## How It Works
+
+When a client sends an HTTP request to your MCP server, FastAPI-MCP can forward selected headers from that request to the underlying API calls. Only headers explicitly listed in the allowlist are forwarded -- all others are silently dropped.
+
+By default, the `authorization` header is forwarded. You can customize this by passing a `headers` list when creating the `FastApiMCP` instance.
+
+## Default Behavior
+
+By default, only the `authorization` header is forwarded:
+
+```python
+from fastapi import FastAPI
+from fastapi_mcp import FastApiMCP
+
+app = FastAPI()
+
+# The 'authorization' header is forwarded by default
+mcp = FastApiMCP(app)
+mcp.mount_http()
+```
+
+This means any `Authorization` header sent by the MCP client will automatically be passed through to your FastAPI endpoints, without any additional configuration.
+
+## Forwarding Custom Headers
+
+To forward additional headers, pass a list of header names to the `headers` parameter:
+
+```python {8}
+from fastapi import FastAPI
+from fastapi_mcp import FastApiMCP
+
+app = FastAPI()
+
+mcp = FastApiMCP(
+    app,
+    headers=["authorization", "api-key", "request-id"],
+)
+mcp.mount_http()
+```
+
+> **Note:** Header matching is **case-insensitive**. Specifying `"Api-Key"` will match `api-key`, `API-KEY`, etc.
+
+## Replacing the Default Headers
+
+The `headers` parameter **replaces** the default list entirely. If you want to forward custom headers without forwarding `authorization`, simply omit it:
+
+```python {8}
+from fastapi import FastAPI
+from fastapi_mcp import FastApiMCP
+
+app = FastAPI()
+
+mcp = FastApiMCP(
+    app,
+    headers=["api-key"],
+)
+mcp.mount_http()
+```
+
+In this case, only `api-key` will be forwarded. The `authorization` header will **not** be forwarded.
+
+## Examples
+
+### Multi-Tenant API
+
+Forward a tenant identifier header so your API can resolve the correct tenant context:
+
+```python {14}
+from fastapi import FastAPI, Header
+from fastapi_mcp import FastApiMCP
+
+app = FastAPI()
+
+@app.get("/items")
+async def list_items(tenant_id: str = Header(..., alias="tenant-id")):
+    return {"tenant": tenant_id, "items": ["a", "b", "c"]}
+
+mcp = FastApiMCP(
+    app,
+    headers=["authorization", "tenant-id"],
+)
+mcp.mount_http()
+```
+
+### Request Tracing
+
+Forward tracing headers for observability across MCP tool calls:
+
+```python {14}
+from fastapi import FastAPI, Header
+from fastapi_mcp import FastApiMCP
+
+app = FastAPI()
+
+@app.get("/status")
+async def get_status(request_id: str = Header(None, alias="request-id")):
+    return {"status": "ok", "request_id": request_id}
+
+mcp = FastApiMCP(
+    app,
+    headers=["authorization", "request-id", "traceparent"],
+)
+mcp.mount_http()
+```
+
+### Client Configuration
+
+To send custom headers from an MCP client, you need to configure the client to include them in its requests. The exact method depends on which client you use.
+
+#### Using `mcp-remote`
+
+[`mcp-remote`](https://www.npmjs.com/package/mcp-remote) is a bridge that lets stdio-based MCP clients (such as Claude Desktop and Cursor) connect to remote HTTP/SSE MCP servers. It supports passing custom headers via repeated `--header` flags.
+
+Each `--header` flag takes a `Name:Value` string. You can reference environment variables using `${VAR}` syntax so that secrets are not hardcoded in the config file:
+
+```json
+{
+  "mcpServers": {
+    "my-server": {
+      "command": "npx",
+      "args": [
+        "mcp-remote",
+        "http://localhost:8000/mcp",
+        "--header",
+        "Authorization:${AUTH_HEADER}",
+        "--header",
+        "Tenant-Id:${TENANT_ID}"
+      ]
+    },
+    "env": {
+      "AUTH_HEADER": "Bearer <your-token>",
+      "TENANT_ID": "my-tenant"
+    }
+  }
+}
+```
+
+The headers specified here must also appear in the `headers` allowlist on the server side, otherwise they will be silently dropped.
+
+#### Using clients with native HTTP support
+
+MCP clients that connect directly over HTTP (without `mcp-remote`) typically include any headers present on the HTTP request automatically. In that case, consult your client's documentation for how to set custom request headers.
