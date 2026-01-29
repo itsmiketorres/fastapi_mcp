@@ -1,0 +1,139 @@
+# Versioning
+
+This project uses [setuptools_scm](https://setuptools-scm.readthedocs.io/) to manage versions. Git tags are the single source of truth for package versioning — no version string is ever hardcoded.
+
+## How It Works
+
+- The package version is derived automatically from Git tags at build time.
+- `setuptools_scm` generates a `fastapi_mcp/_version.py` file during the build process. This file is listed in `.gitignore` and must not be committed.
+- At runtime, `fastapi_mcp.__version__` reads from this generated file first, then falls back to `importlib.metadata`, and finally to `"0.0.0.dev0"` as a last resort.
+
+## Version Format
+
+Versions follow [PEP 440](https://peps.python.org/pep-0440/) and are derived from Git state:
+
+| Git state | Example version |
+|---|---|
+| On a tagged commit (`v0.4.0`) | `0.4.0` |
+| 3 commits after `v0.4.0` | `0.4.1.dev3+g1234abc` |
+| Uncommitted changes on `v0.4.0` | `0.4.1.dev0+g1234abc.d20250128` |
+
+## Creating a Release
+
+Follow these steps in order. Skipping or reordering them leads to the issues described in [What Goes Wrong](#what-goes-wrong-if-steps-are-skipped).
+
+1. Update `CHANGELOG.md` with the release notes.
+2. Commit the changelog update to `main`.
+3. Create and push an **annotated** Git tag. The `v` prefix is **required** — tags without it are silently ignored. Lightweight tags (without `-a`) are also not supported:
+
+   ```bash
+   # Correct — annotated tag with v prefix:
+   git tag -a v0.5.0 -m "Release v0.5.0"
+   git push origin v0.5.0
+
+   # WRONG — missing v prefix (will be ignored by setuptools_scm):
+   # git tag -a 0.5.0 -m "Release 0.5.0"
+
+   # WRONG — lightweight tag (will be ignored by setuptools_scm):
+   # git tag v0.5.0
+   ```
+
+4. The CI/CD pipeline will build and publish the package with the version derived from the tag.
+
+## What Goes Wrong If Steps Are Skipped
+
+Understanding the failure modes helps diagnose issues quickly:
+
+| Skipped step | Consequence |
+|---|---|
+| Using a **lightweight** tag instead of annotated (`git tag v0.5.0` without `-a`) | `setuptools_scm` cannot read the tag. The build version falls back to a long `.dev` string like `0.4.1.dev4+g1234abc`, and a warning is logged. |
+| Omitting the **`v` prefix** from the tag (`git tag -a 0.5.0` instead of `git tag -a v0.5.0`) | `setuptools_scm` silently skips the tag because it does not match the required `tag_regex` pattern. The version falls back to a `.dev` string as if no tag exists. |
+| Pushing the tag **without** pushing the commit first | CI checks out a commit that doesn't exist on the remote yet. The build either fails or resolves to a `.dev` version. |
+| Forgetting to tag at all | Every build produces a `.dev` version derived from the distance to the last known tag. PyPI rejects uploads for `.dev` versions by default under strict mode. |
+| Committing `_version.py` to the repo | The stale committed file shadows the freshly generated one. Builds and installs may report an outdated version until the file is removed from tracking. |
+| Running `pip install .` without a Git checkout (e.g., from a plain tarball) | No Git metadata is available. `setuptools_scm` raises `LookupError` during the build. The package cannot be built this way — use a proper source distribution (`pip install fastapi-mcp` from PyPI) or an editable install from a Git clone instead. |
+
+## Local Development
+
+When working locally from a Git checkout, the version is computed from Git metadata automatically. To see the current version:
+
+```python
+import fastapi_mcp
+print(fastapi_mcp.__version__)
+```
+
+Or via the command line after installing the package in editable mode:
+
+```bash
+pip install -e .
+python -c "import fastapi_mcp; print(fastapi_mcp.__version__)"
+```
+
+If the package is installed outside of a Git repository (e.g., from a source tarball that lacks Git metadata), `importlib.metadata` is used as a fallback.
+
+## Tag Format
+
+> **The `v` prefix is required.** Tags must follow the pattern `v<major>.<minor>.<patch>` (e.g., `v0.4.0`, `v1.0.0`).
+> A tag like `0.5.0` without the `v` prefix will be **silently ignored** by `setuptools_scm` and the build will fall back to a `.dev` version.
+
+The leading `v` is stripped automatically by `setuptools_scm` to produce a PEP 440 version string (e.g., `v0.4.0` → `0.4.0`). This prefix requirement is enforced by the `tag_regex` pattern in `pyproject.toml`.
+
+## Configuration
+
+All `setuptools_scm` configuration lives in `pyproject.toml`:
+
+```toml
+[build-system]
+requires = ["setuptools>=64", "setuptools_scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+dynamic = ["version"]
+
+[tool.setuptools_scm]
+version_file = "fastapi_mcp/_version.py"
+tag_regex = "^v(?P<version>\\d+\\.\\d+\\.\\d+)$"
+```
+
+The `tag_regex` ensures only tags with the `v` prefix are recognized (e.g., `v1.0.0`). Tags without it (e.g., `1.0.0`) are silently ignored.
+
+## Troubleshooting
+
+### "LookupError: setuptools-scm was unable to detect version"
+
+This means `setuptools_scm` could not find any Git tags in the repository history. Possible causes:
+
+- The repository has no annotated tags at all. Create one with the **`v` prefix**: `git tag -a v0.0.0 -m "Initial tag"` and rebuild.
+- The tag exists but is missing the **`v` prefix** (e.g., `0.5.0` instead of `v0.5.0`). Re-tag with the prefix: `git tag -d 0.5.0 && git tag -a v0.5.0 -m "Release v0.5.0"`.
+- The tag exists but is lightweight. Convert it: `git tag -d v0.5.0 && git tag -a v0.5.0 -m "Release v0.5.0"`.
+- You are building from a shallow clone (`git clone --depth 1`). Fetch the full history: `git fetch --unshallow`.
+
+### Version is always a `.dev` string
+
+The version resolves to something like `0.4.1.dev3+g1234abc` instead of a clean release version. This means the current commit is *not* the tagged commit. Either:
+
+- You are on a commit after the tag — this is expected behavior during development. Tag the commit when you are ready to release.
+- The tag exists but is missing the `v` prefix. Verify with `git tag -l` and ensure your tag starts with `v`.
+- The tag was not pushed (`git push origin <tag>`), so CI never saw it.
+
+### `__version__` is `"0.0.0.dev0"`
+
+The fallback version is in use, which means both `_version.py` and `importlib.metadata` failed to resolve a version. Check:
+
+- Is the package installed? Run `pip show fastapi-mcp` to confirm.
+- If installed in editable mode, does the `.git` directory exist in the source tree? Editable installs require Git metadata at build time.
+- If `_version.py` was committed to the repo, remove it from tracking: `git rm --cached fastapi_mcp/_version.py`.
+
+### Stale version after pulling new tags
+
+`pip install -e .` caches build metadata. After pulling new tags, reinstall:
+
+```bash
+pip install -e . --no-build-isolation
+```
+
+Or force a clean rebuild:
+
+```bash
+pip install -e . --force-reinstall --no-deps
+```

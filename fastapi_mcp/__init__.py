@@ -5,12 +5,14 @@ Created by Tadata Inc. (https://github.com/tadata-org)
 """
 
 try:
-    from importlib.metadata import version
+    from fastapi_mcp._version import version as __version__
+except ImportError:  # pragma: no cover
+    try:
+        from importlib.metadata import version
 
-    __version__ = version("fastapi-mcp")
-except Exception:  # pragma: no cover
-    # Fallback for local development
-    __version__ = "0.0.0.dev0"  # pragma: no cover
+        __version__ = version("fastapi-mcp")
+    except Exception:
+        __version__ = "0.0.0.dev0"
 
 from .server import FastApiMCP
 from .types import AuthConfig, OAuthMetadata
